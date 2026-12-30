@@ -1,0 +1,5 @@
+.vault_key
+.env*
+data/*.json
+__pycache__/
+*.pyc

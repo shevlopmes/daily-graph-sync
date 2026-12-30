@@ -1,0 +1,85 @@
+name: Daily Vault Sync
+
+on:
+  schedule:
+    # Daily 12:03 PM Europe/Nicosia (:03 avoids :00 global cron congestion; Python gates on local hour == 12 across DST)
+    - cron: '3 9,10 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Dispatch mode (manual or test)'
+        required: false
+        default: 'manual'
+      delay_seconds:
+        description: 'Optional cloud delay in seconds before dispatching'
+        required: false
+        default: '0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-vault-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Ensure cryptography package & pre-flight vault verification
+        env:
+          VAULT_KEY: ${{ secrets.VAULT_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 -c "import cryptography" 2>/dev/null || pip install -q cryptography
+          if [ -z "$VAULT_KEY" ] || [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "ERROR: Missing required repository secrets." >&2
+            exit 1
+          fi
+          python3 scripts/dispatch_daily.py --mode test --check-only
+
+      - name: Optional cloud delay (for laptop-off verification)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.delay_seconds != '0' && inputs.delay_seconds != '' }}
+        run: |
+          DELAY="${{ inputs.delay_seconds }}"
+          echo "Cloud runner active; sleeping ${DELAY}s before dispatching..."
+          sleep "$DELAY"
+
+      - name: Pull latest main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main
+
+      - name: Decrypt in RAM, dispatch to Telegram, and re-seal vault
+        env:
+          VAULT_KEY: ${{ secrets.VAULT_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MODE="${{ inputs.mode || 'manual' }}"
+          else
+            MODE="daily"
+          fi
+          python3 scripts/dispatch_daily.py --mode "$MODE"
+
+      - name: Commit re-sealed vault.enc
+        run: |
+          if git diff --quiet data/vault.enc; then
+            echo "No vault changes to commit."
+          else
+            git add data/vault.enc
+            git commit -m "chore(vault): rotate nonce and update ledger [skip ci]"
+            git pull --rebase origin main
+            git push origin main
+          fi
